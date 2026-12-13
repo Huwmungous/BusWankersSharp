@@ -83,6 +83,9 @@ NC='\033[0m'
 # ----------------------------
 DO_PULL=true
 DO_START=true
+FORCE=false
+RESET=false
+DRY_RUN=false
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -90,12 +93,18 @@ while [ $# -gt 0 ]; do
         --target-user) TARGET_USER="$2"; shift 2 ;;
         --no-pull)   DO_PULL=false; shift ;;
         --no-start)  DO_START=false; shift ;;
+        -f|--force) FORCE=true; shift ;;
+        --reset)    RESET=true; shift ;;
+        -n|--dry-run) DRY_RUN=true; shift ;;
         --help|-h)
-            echo "Usage: $0 [--target HOST] [--target-user USER] [--no-pull] [--no-start]"
+            echo "Usage: $0 [--target HOST] [--target-user USER] [--no-pull] [--no-start] [-f|--force] [--reset] [-n|--dry-run]"
             echo "  --target HOST      Box to deploy to. DEFAULT: intelligence."
             echo "  --target-user USER SSH/sudo user on the target. DEFAULT: hugh."
             echo "  --no-pull          Skip git pull (build from current state)"
             echo "  --no-start         Deploy only, don't start the service"
+            echo "  -f, --force        Deploy even if nothing changed since the last deploy"
+            echo "  --reset            Forget the change-detection baseline first"
+            echo "  -n, --dry-run      Report what would happen without building or shipping"
             exit 0
             ;;
         *)
@@ -113,6 +122,23 @@ REMOTE=true
 case "$TARGET_HOST" in
     localhost|127.0.0.1|"$THIS_HOST"|"$THIS_SHORT") REMOTE=false ;;
 esac
+
+# Repo-relative directories whose changes warrant a redeploy (same scheme as
+# IFLogViewer/deploy-logs-app.sh and MCP Servers/deploy-all-MCPServers.sh).
+WATCH_PATHS_BW=(
+    "UploaderService"
+)
+# IFGlobal is a ProjectReference (compiled in), not a package - see the
+# header comment above - so a change there is a change to this build even
+# though nothing under UploaderService moved.
+WATCH_PATHS_IF=(
+    "csharp/IFGlobal"
+)
+
+# One baseline per TARGET_HOST (not per build box - queeg can deploy to
+# different targets via --target), same scheme as the frontend script.
+STATE_DIR="${BUSWANKERS_BACKEND_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/buswankers-backend-deploy}"
+STATE_FILE="$STATE_DIR/${TARGET_HOST}.deployed"
 
 echo "========================================"
 echo -e "${BLUE}  BusWankersSharp UploaderService Deployment${NC}"
@@ -218,6 +244,72 @@ else
 fi
 
 # ----------------------------
+# Phase 1b: Change detection
+# ----------------------------
+# Same scheme as IFLogViewer/deploy-logs-app.sh and MCP Servers/deploy-all-
+# MCPServers.sh: compare BOTH repos' HEADs (this build depends on BW_REPO AND
+# IF_REPO - see WATCH_PATHS_BW/WATCH_PATHS_IF above) against the commits last
+# successfully shipped to TARGET_HOST ($STATE_FILE, one line per repo). Build
+# and deploy are skipped unless something under the watched paths changed
+# since then. The baseline advances only once Phase 3 succeeds, so a failed
+# run is retried next time.
+#
+# Before this existed, "deploy buswankers backend" did a clean dotnet publish
+# and remote install unconditionally on EVERY rozebowl_deploy signal, however
+# unrelated the step that triggered it, piggybacking on queeg's loop with no
+# way to tell "nothing changed" from "something changed".
+echo -e "${BLUE}>>> Phase 1b: Change Detection${NC}"
+BW_HEAD="$(git -C "$BW_REPO" rev-parse HEAD)"
+IF_HEAD="$(git -C "$IF_REPO" rev-parse HEAD)"
+PREV_BW_HEAD=""
+PREV_IF_HEAD=""
+if [ "$RESET" = true ]; then
+    [ "$DRY_RUN" = true ] || rm -f "$STATE_FILE"
+    echo "    baseline reset (--reset)"
+elif [ -f "$STATE_FILE" ]; then
+    PREV_BW_HEAD="$(sed -n '1p' "$STATE_FILE" | tr -d '[:space:]')"
+    PREV_IF_HEAD="$(sed -n '2p' "$STATE_FILE" | tr -d '[:space:]')"
+fi
+
+baseline_valid() {   # repo-dir, commit
+    git -C "$1" cat-file -e "${2}^{commit}" 2>/dev/null
+}
+
+# True if anything under the given watch paths changed since $2 in repo $1,
+# or $2 is unusable/blank. Collected into a variable rather than piped to
+# grep -q: with pipefail in effect elsewhere, grep's early exit would SIGPIPE
+# git and turn a real change into "unchanged".
+watched_changed() {   # repo-dir, baseline-commit, path...
+    local dir="$1" base="$2"; shift 2
+    [ -z "$base" ] && return 0
+    baseline_valid "$dir" "$base" || return 0
+    local changed
+    changed="$(
+        git -C "$dir" diff --name-only "$base" -- "$@" 2>/dev/null
+        git -C "$dir" ls-files --others --exclude-standard -- "$@" 2>/dev/null
+    )"
+    [ -n "$changed" ]
+}
+
+echo "    BW HEAD:  ${BW_HEAD:0:8}  (baseline ${PREV_BW_HEAD:-none})"
+echo "    IF HEAD:  ${IF_HEAD:0:8}  (baseline ${PREV_IF_HEAD:-none})"
+
+if [ "$FORCE" = true ]; then
+    echo "    --force: deploying regardless of changes"
+elif watched_changed "$BW_REPO" "$PREV_BW_HEAD" "${WATCH_PATHS_BW[@]}" || watched_changed "$IF_REPO" "$PREV_IF_HEAD" "${WATCH_PATHS_IF[@]}"; then
+    echo "    Changes detected under: ${WATCH_PATHS_BW[*]} (BusWankersSharp) / ${WATCH_PATHS_IF[*]} (Infoforum)"
+else
+    echo -e "${GREEN}[OK] Nothing to deploy - $SERVICE_NAME is up to date on ${TARGET_HOST}.${NC} Use --force to deploy anyway."
+    exit 0
+fi
+
+if [ "$DRY_RUN" = true ]; then
+    echo "    Dry run - would build and deploy to $TARGET_HOST. Baseline left untouched."
+    exit 0
+fi
+echo ""
+
+# ----------------------------
 # Phase 2: Build
 # ----------------------------
 echo -e "${BLUE}>>> Phase 2: Build & Publish${NC}"
@@ -292,6 +384,16 @@ else
         sudo bash "$STAGE/buswankers-remote-install.sh" "$STAGE"
     fi
 fi
+
+# ----------------------------
+# Record baseline
+# ----------------------------
+# Only reached when Phase 3 (install, local or remote) succeeded (set -e
+# above), so a failed build/ship/install leaves the old baseline in place
+# and is retried next run. Keyed by TARGET_HOST, same as STATE_FILE above.
+mkdir -p "$STATE_DIR"
+printf '%s\n%s\n' "$BW_HEAD" "$IF_HEAD" > "$STATE_FILE"
+echo "Baseline recorded: BW ${BW_HEAD:0:8}, IF ${IF_HEAD:0:8} -> $STATE_FILE"
 
 echo ""
 echo "========================================"
